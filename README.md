@@ -1,2 +1,1 @@
-#py-lab
 projects, notebooks
