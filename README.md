@@ -1,1 +1,1 @@
-projects, notebooks
+A relational database design for a library that uses RFID tags for book circulation. Every physical book carries an RFID tag; readers at the circulation desk and exit gates scan tags and write events to the database, replacing manual entry at checkout and return.
