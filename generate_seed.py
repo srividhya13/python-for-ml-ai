@@ -428,6 +428,13 @@ out.append("-- Generated: {}".format(TODAY.isoformat()))
 out.append("-- =====================================================")
 out.append("USE library_db;")
 out.append("")
+out.append("-- MySQL Workbench runs with safe-update mode ON by default, which")
+out.append("-- rejects any DELETE lacking a WHERE on a key column. The clear-down")
+out.append("-- below is intentionally unfiltered, so the guard is lifted for this")
+out.append("-- session only and restored at the end of the file.")
+out.append("SET @old_safe_updates = @@SQL_SAFE_UPDATES;")
+out.append("SET SQL_SAFE_UPDATES = 0;")
+out.append("")
 out.append("-- Clear in reverse dependency order (FKs are RESTRICT)")
 out.append("DELETE FROM rfid_scans;")
 out.append("DELETE FROM fines;")
@@ -482,5 +489,9 @@ out.append("-- {} raw scans (45 with no matching copy or loan)".format(len(scans
 out.append(batch_insert("rfid_scans",
     ["scan_id", "rfid_tag", "scanned_at", "scan_type"],
     [[str(s[0]), q(s[1]), dt(s[2]), q(s[3])] for s in scans], size=100))
+
+out.append("-- Restore the session's original safe-update setting")
+out.append("SET SQL_SAFE_UPDATES = @old_safe_updates;")
+out.append("")
 
 print("\n".join(out))

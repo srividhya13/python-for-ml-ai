@@ -5,6 +5,13 @@
 -- =====================================================
 USE library_db;
 
+-- MySQL Workbench runs with safe-update mode ON by default, which
+-- rejects any DELETE lacking a WHERE on a key column. The clear-down
+-- below is intentionally unfiltered, so the guard is lifted for this
+-- session only and restored at the end of the file.
+SET @old_safe_updates = @@SQL_SAFE_UPDATES;
+SET SQL_SAFE_UPDATES = 0;
+
 -- Clear in reverse dependency order (FKs are RESTRICT)
 DELETE FROM rfid_scans;
 DELETE FROM fines;
@@ -2020,4 +2027,7 @@ INSERT INTO rfid_scans (scan_id, rfid_tag, scanned_at, scan_type) VALUES
   (793, 'RFID-000174', '2026-07-16 12:28:39', 'INVENTORY'),
   (794, 'RFID-000078', '2026-07-16 12:55:08', 'ISSUE'),
   (795, 'RFID-900028', '2026-07-17 10:20:34', 'INVENTORY');
+
+-- Restore the session's original safe-update setting
+SET SQL_SAFE_UPDATES = @old_safe_updates;
 
