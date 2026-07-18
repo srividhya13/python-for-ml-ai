@@ -1,203 +1,162 @@
--- =====================================================================
--- RFID-Based Library Management System
--- Schema definition (MySQL 8.0+)
+-- =====================================================
+-- Library Management System — RFID Circulation Database
+-- schema.sql  |  MySQL 8.0  |  re-runnable from zero
 --
--- Normalized to 3NF. Seven tables covering the full circulation
--- lifecycle: membership, catalog, physical inventory, borrowing,
--- reservations, fines, and raw RFID scan events.
--- =====================================================================
+-- 7 tables covering the circulation lifecycle:
+--   members, books, book_copies, issues, reservations, fines, rfid_scans
+-- =====================================================
 
-DROP DATABASE IF EXISTS library_rfid;
-CREATE DATABASE library_rfid
-  CHARACTER SET utf8mb4
-  COLLATE utf8mb4_unicode_ci;
-USE library_rfid;
+CREATE DATABASE IF NOT EXISTS library_db;
+USE library_db;
+
+-- Drop children before parents (FKs are RESTRICT by default)
+DROP TABLE IF EXISTS rfid_scans;
+DROP TABLE IF EXISTS fines;
+DROP TABLE IF EXISTS reservations;
+DROP TABLE IF EXISTS issues;
+DROP TABLE IF EXISTS book_copies;
+DROP TABLE IF EXISTS books;
+DROP TABLE IF EXISTS members;
 
 
--- ---------------------------------------------------------------------
--- 1. MEMBERS
--- `referred_by` is a self-referencing FK: a member may be introduced by
--- an existing member. Enables referral-chain queries (self join /
--- recursive CTE). ON DELETE SET NULL so removing a referrer does not
--- cascade away the people they introduced.
--- ---------------------------------------------------------------------
+-- -----------------------------------------------------
+-- members : a person who can borrow.
+-- member_id is a surrogate key: email is unique but mutable,
+-- and every child row would otherwise carry 254 chars.
+-- -----------------------------------------------------
 CREATE TABLE members (
-    member_id    INT AUTO_INCREMENT PRIMARY KEY,
-    name         VARCHAR(100)  NOT NULL,
-    email        VARCHAR(120)  NOT NULL,
-    phone        VARCHAR(15),
-    join_date    DATE          NOT NULL,
-    expiry_date  DATE          NOT NULL,
-    referred_by  INT           NULL,
-    status       ENUM('active','expired','suspended')
-                               NOT NULL DEFAULT 'active',
+    member_id           INT UNSIGNED NOT NULL AUTO_INCREMENT,
+    full_name           VARCHAR(120) NOT NULL,
+    email               VARCHAR(254) NOT NULL,
+    phone               VARCHAR(20),
+    join_date           DATE         NOT NULL,
+    membership_expiry   DATE         NOT NULL,
 
-    CONSTRAINT uq_members_email     UNIQUE (email),
-    CONSTRAINT fk_members_referrer  FOREIGN KEY (referred_by)
-                                    REFERENCES members(member_id)
-                                    ON DELETE SET NULL,
-    CONSTRAINT chk_members_validity CHECK (expiry_date > join_date),
-    CONSTRAINT chk_members_email    CHECK (email LIKE '%_@_%._%')
+    PRIMARY KEY (member_id),
+    CONSTRAINT uq_members_email UNIQUE (email),
+    CONSTRAINT chk_members_expiry CHECK (membership_expiry >= join_date)
 ) ENGINE=InnoDB;
 
-CREATE INDEX idx_members_status ON members(status);
 
-
--- ---------------------------------------------------------------------
--- 2. BOOKS  (bibliographic title — the abstract work)
--- One row per ISBN. Physical objects live in book_copies.
--- ---------------------------------------------------------------------
+-- -----------------------------------------------------
+-- books : the TITLE — a concept, not a physical object.
+-- ISBN is UNIQUE but is not the PK: it is externally controlled,
+-- 13 bytes wide in every FK, and a new edition is a new row.
+-- -----------------------------------------------------
 CREATE TABLE books (
-    book_id    INT AUTO_INCREMENT PRIMARY KEY,
-    isbn       VARCHAR(17)  NOT NULL,
-    title      VARCHAR(200) NOT NULL,
-    author     VARCHAR(120) NOT NULL,
-    publisher  VARCHAR(120),
-    category   ENUM('fiction','science','history','technology',
-                    'biography','reference','children')
-                            NOT NULL,
-    pub_year   SMALLINT,
+    book_id             INT UNSIGNED      NOT NULL AUTO_INCREMENT,
+    isbn                CHAR(13)          NOT NULL,
+    title               VARCHAR(200)      NOT NULL,
+    author              VARCHAR(120)      NOT NULL,
+    publisher           VARCHAR(120),
+    category            VARCHAR(50)       NOT NULL,
+    publication_year    SMALLINT UNSIGNED NOT NULL,
 
-    CONSTRAINT uq_books_isbn    UNIQUE (isbn),
-    CONSTRAINT chk_books_year   CHECK (pub_year BETWEEN 1450 AND 2100)
+    PRIMARY KEY (book_id),
+    CONSTRAINT uq_books_isbn UNIQUE (isbn),
+    CONSTRAINT chk_books_pub_year CHECK (publication_year BETWEEN 1450 AND 2100)
 ) ENGINE=InnoDB;
 
-CREATE INDEX idx_books_author   ON books(author);
-CREATE INDEX idx_books_category ON books(category);
-CREATE INDEX idx_books_title    ON books(title);
 
-
--- ---------------------------------------------------------------------
--- 3. BOOK_COPIES  (physical inventory)
--- The RFID tag lives HERE, not on books. A tag is affixed to a physical
--- object, so the library's five copies of one title are five rows with
--- five distinct tags. This split is what makes per-copy availability
--- answerable at all.
--- ON DELETE CASCADE: a copy has no meaning without its title.
--- ---------------------------------------------------------------------
+-- -----------------------------------------------------
+-- book_copies : the PHYSICAL object. One RFID tag per copy.
+-- No is_available flag — availability is DERIVED from issues.
+-- copy_status carries a different kind of fact (lost/damaged/withdrawn).
+-- -----------------------------------------------------
 CREATE TABLE book_copies (
-    copy_id        INT AUTO_INCREMENT PRIMARY KEY,
-    book_id        INT          NOT NULL,
-    rfid_tag       VARCHAR(24)  NOT NULL,
-    status         ENUM('available','issued','reserved','lost','damaged')
-                                NOT NULL DEFAULT 'available',
-    shelf_location VARCHAR(20),
-    acquired_date  DATE         NOT NULL,
+    copy_id             INT UNSIGNED NOT NULL AUTO_INCREMENT,
+    book_id             INT UNSIGNED NOT NULL,
+    rfid_tag            VARCHAR(64)  NOT NULL,
+    shelf_location      VARCHAR(30)  NOT NULL,
+    copy_status         ENUM('ACTIVE','LOST','DAMAGED','WITHDRAWN')
+                        NOT NULL DEFAULT 'ACTIVE',
 
-    CONSTRAINT uq_copies_rfid  UNIQUE (rfid_tag),
-    CONSTRAINT fk_copies_book  FOREIGN KEY (book_id)
-                               REFERENCES books(book_id)
-                               ON DELETE CASCADE
+    PRIMARY KEY (copy_id),
+    CONSTRAINT uq_book_copies_rfid UNIQUE (rfid_tag),
+    CONSTRAINT fk_book_copies_book
+        FOREIGN KEY (book_id) REFERENCES books(book_id)
 ) ENGINE=InnoDB;
 
-CREATE INDEX idx_copies_book   ON book_copies(book_id);
-CREATE INDEX idx_copies_status ON book_copies(status);
 
-
--- ---------------------------------------------------------------------
--- 4. ISSUES  (borrowing transactions)
--- return_date IS NULL  <=>  the copy is currently out on loan.
--- No redundant "is_returned" flag: the NULL carries the state, which
--- keeps "currently borrowed" and "never returned" as clean NULL tests.
--- ON DELETE RESTRICT protects circulation history from deletion.
--- ---------------------------------------------------------------------
+-- -----------------------------------------------------
+-- issues : one borrowing event. Points at a COPY, not a title.
+-- return_date IS NULL  <=>  the book is still out.
+-- KNOWN LIMIT: nothing stops two open loans on the same copy.
+-- MySQL has no partial/filtered unique index; enforced upstream.
+-- -----------------------------------------------------
 CREATE TABLE issues (
-    issue_id      INT AUTO_INCREMENT PRIMARY KEY,
-    copy_id       INT      NOT NULL,
-    member_id     INT      NOT NULL,
-    issue_date    DATE     NOT NULL,
-    due_date      DATE     NOT NULL,
-    return_date   DATE     NULL,
-    renewal_count TINYINT  NOT NULL DEFAULT 0,
+    issue_id            INT UNSIGNED NOT NULL AUTO_INCREMENT,
+    copy_id             INT UNSIGNED NOT NULL,
+    member_id           INT UNSIGNED NOT NULL,
+    issue_date          DATE         NOT NULL,
+    due_date            DATE         NOT NULL,
+    return_date         DATE,
 
-    CONSTRAINT fk_issues_copy    FOREIGN KEY (copy_id)
-                                 REFERENCES book_copies(copy_id)
-                                 ON DELETE RESTRICT,
-    CONSTRAINT fk_issues_member  FOREIGN KEY (member_id)
-                                 REFERENCES members(member_id)
-                                 ON DELETE RESTRICT,
-    CONSTRAINT chk_issues_due    CHECK (due_date > issue_date),
-    CONSTRAINT chk_issues_return CHECK (return_date IS NULL
-                                        OR return_date >= issue_date),
-    CONSTRAINT chk_issues_renew  CHECK (renewal_count BETWEEN 0 AND 2)
+    PRIMARY KEY (issue_id),
+    CONSTRAINT fk_issues_copy
+        FOREIGN KEY (copy_id) REFERENCES book_copies(copy_id),
+    CONSTRAINT fk_issues_member
+        FOREIGN KEY (member_id) REFERENCES members(member_id),
+    CONSTRAINT chk_issues_due CHECK (due_date >= issue_date),
+    -- Redundant by design: NULL >= date is UNKNOWN, and CHECK rejects
+    -- only FALSE. Kept explicit so the NULL case reads as intentional.
+    CONSTRAINT chk_issues_return CHECK (return_date IS NULL OR return_date >= issue_date)
 ) ENGINE=InnoDB;
 
-CREATE INDEX idx_issues_member  ON issues(member_id);
-CREATE INDEX idx_issues_copy    ON issues(copy_id);
-CREATE INDEX idx_issues_open    ON issues(return_date, due_date);
 
-
--- ---------------------------------------------------------------------
--- 5. RESERVATIONS
--- Reservations point at book_id (the title), NOT copy_id. A member wants
--- "Sapiens", not "the specific copy with tag RF-0294". Fulfilment binds
--- whichever copy is returned first.
--- ---------------------------------------------------------------------
+-- -----------------------------------------------------
+-- reservations : you reserve a TITLE, not a copy.
+-- fulfilled_by_copy_id is NULL until a physical copy satisfies it.
+-- -----------------------------------------------------
 CREATE TABLE reservations (
-    reservation_id INT AUTO_INCREMENT PRIMARY KEY,
-    book_id        INT      NOT NULL,
-    member_id      INT      NOT NULL,
-    reserved_at    DATETIME NOT NULL,
-    status         ENUM('pending','fulfilled','cancelled','expired')
-                            NOT NULL DEFAULT 'pending',
-    expires_on     DATE     NOT NULL,
+    reservation_id       INT UNSIGNED NOT NULL AUTO_INCREMENT,
+    book_id              INT UNSIGNED NOT NULL,
+    member_id            INT UNSIGNED NOT NULL,
+    reserved_at          DATETIME     NOT NULL,
+    status               ENUM('PENDING','FULFILLED','CANCELLED','EXPIRED')
+                         NOT NULL DEFAULT 'PENDING',
+    fulfilled_by_copy_id INT UNSIGNED,
 
-    CONSTRAINT fk_resv_book   FOREIGN KEY (book_id)
-                              REFERENCES books(book_id)
-                              ON DELETE CASCADE,
-    CONSTRAINT fk_resv_member FOREIGN KEY (member_id)
-                              REFERENCES members(member_id)
-                              ON DELETE CASCADE
+    PRIMARY KEY (reservation_id),
+    FOREIGN KEY (book_id)              REFERENCES books(book_id),
+    FOREIGN KEY (member_id)            REFERENCES members(member_id),
+    FOREIGN KEY (fulfilled_by_copy_id) REFERENCES book_copies(copy_id)
 ) ENGINE=InnoDB;
 
-CREATE INDEX idx_resv_queue  ON reservations(book_id, status, reserved_at);
-CREATE INDEX idx_resv_member ON reservations(member_id);
 
-
--- ---------------------------------------------------------------------
--- 6. FINES
--- One fine per overdue issue -> issue_id is UNIQUE, giving a 1:0..1
--- relationship rather than 1:N.
--- paid_date IS NULL <=> outstanding. A fine cannot be both paid and
--- waived; the CHECK enforces that.
--- ---------------------------------------------------------------------
+-- -----------------------------------------------------
+-- fines : money owed on an overdue return.
+-- DECIMAL(8,2) — never FLOAT. Money must be exact base-10.
+-- issue_id is NOT unique: one loan can be overdue AND damaged.
+-- -----------------------------------------------------
 CREATE TABLE fines (
-    fine_id   INT AUTO_INCREMENT PRIMARY KEY,
-    issue_id  INT           NOT NULL,
-    amount    DECIMAL(7,2)  NOT NULL,
-    fine_date DATE          NOT NULL,
-    paid_date DATE          NULL,
-    waived    BOOLEAN       NOT NULL DEFAULT FALSE,
+    fine_id             INT UNSIGNED NOT NULL AUTO_INCREMENT,
+    issue_id            INT UNSIGNED NOT NULL,
+    amount              DECIMAL(8,2) NOT NULL,
+    assessed_date       DATE         NOT NULL,
+    paid_date           DATE,
+    status              ENUM('UNPAID','PAID','WAIVED')
+                        NOT NULL DEFAULT 'UNPAID',
 
-    CONSTRAINT uq_fines_issue   UNIQUE (issue_id),
-    CONSTRAINT fk_fines_issue   FOREIGN KEY (issue_id)
-                                REFERENCES issues(issue_id)
-                                ON DELETE RESTRICT,
-    CONSTRAINT chk_fines_amount CHECK (amount > 0),
-    CONSTRAINT chk_fines_settle CHECK (NOT (paid_date IS NOT NULL
-                                            AND waived = TRUE))
+    PRIMARY KEY (fine_id),
+    FOREIGN KEY (issue_id) REFERENCES issues(issue_id),
+    CHECK (amount >= 0),
+    CHECK (paid_date IS NULL OR paid_date >= assessed_date)
 ) ENGINE=InnoDB;
 
-CREATE INDEX idx_fines_unpaid ON fines(paid_date);
 
-
--- ---------------------------------------------------------------------
--- 7. RFID_SCANS  (raw hardware event log)
--- Deliberately stores rfid_tag as a plain string with NO foreign key.
--- A reader emits a tag ID; it has no knowledge of copy_id and cannot
--- validate against the catalog. Resolution to a copy happens at query
--- time, which makes unmatched scans (unregistered tag, misread, cloned
--- tag) a real and detectable condition rather than an impossible one.
--- This table is append-only.
--- ---------------------------------------------------------------------
+-- -----------------------------------------------------
+-- rfid_scans : raw scanner log. NO foreign key, deliberately.
+-- A reader emits a tag string and has no idea what it maps to.
+-- An FK would REJECT unregistered/misread tags at insert — but those
+-- events are exactly what we want to see. The join to book_copies
+-- happens at query time; unmatched tags surface as an anti-join.
+-- -----------------------------------------------------
 CREATE TABLE rfid_scans (
-    scan_id   BIGINT AUTO_INCREMENT PRIMARY KEY,
-    rfid_tag  VARCHAR(24) NOT NULL,
-    scan_time DATETIME    NOT NULL,
-    scan_type ENUM('issue','return','inventory','gate_alarm')
-                          NOT NULL,
-    gate_id   VARCHAR(10) NOT NULL
-) ENGINE=InnoDB;
+    scan_id             INT UNSIGNED NOT NULL AUTO_INCREMENT,
+    rfid_tag            VARCHAR(64)  NOT NULL,
+    scanned_at          DATETIME     NOT NULL,
+    scan_type           ENUM('ISSUE','RETURN','INVENTORY') NOT NULL,
 
-CREATE INDEX idx_scans_tag  ON rfid_scans(rfid_tag, scan_time);
-CREATE INDEX idx_scans_time ON rfid_scans(scan_time);
+    PRIMARY KEY (scan_id)
+) ENGINE=InnoDB;
